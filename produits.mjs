@@ -17,7 +17,7 @@ const SOURCE = "https://static.openfoodfacts.org/data/en.openfoodfacts.org.produ
 const TARGET = new URL("produits.json", import.meta.url);
 
 /** Nombre de personnes ayant scanné le produit (`unique_scans_n`) : en dessous, il n'est pas courant. */
-const MIN_SCANS = 50;
+const MIN_SCANS = 10;
 const MAX_LENGTH = 60;
 
 /** Rayon par groupe d'aliments d'Open Food Facts. Le reste va dans « autres ». */
@@ -61,7 +61,8 @@ const APART = /en:(nut-butters|peanut-butters|crisps|salty-snacks)(,|$)/;
 // L'alcool, les laits et repas de bébé, les compléments et les substituts de repas ne sont pas proposés :
 // leur publicité est encadrée, ou ce n'est pas un aliment du quotidien.
 const LEFT_OUT =
-  /en:(alcoholic-beverages|baby-foods|baby-milks|dietary-supplements|bodybuilding-supplements|meal-replacements|non-food-products|pet-foods?|open-beauty-facts)(,|$)/;
+  /en:(alcoholic-beverages|baby-foods|baby-milks|dietary-supplements|bodybuilding-supplements|protein-powders|protein-shakes|meal-replacements|non-food-products|pet-foods?|open-beauty-facts)(,|$)|compl[ée]ments? alimentaire/i;
+const POWDER = /(^|[ -])(whey|isolate?|gainer|creatine|bcaa)([ -]|$)/i;
 
 /** Les noms viennent de bénévoles de tous les pays : un mot étranger courant trahit un nom non français. */
 const FOREIGN =
@@ -117,7 +118,9 @@ function label(product) {
   );
   const brand = calm(oneSpace(product.brands.split(",")[0]));
   const words = plain(name);
-  if (name.length < 3 || brand === "" || FOREIGN.test(name)) return null;
+  // Un poids écrit à la place de la marque : la fiche n'est pas propre.
+  if (name.length < 3 || brand === "" || oneSpace(withoutSize(brand)) !== brand) return null;
+  if (FOREIGN.test(name)) return null;
   const said = plain(brand).every((word) => words.includes(word));
   if (!said && !FRENCH_CODE.test(product.code) && !FRENCH.test(name)) return null;
   const text = said ? name : `${name}, ${brand}`;
@@ -156,6 +159,7 @@ for await (const line of createInterface({ input: source.pipe(unzipped) })) {
       "categories_tags",
       "countries_tags",
       "food_groups",
+      "energy-kcal_100g",
       "unique_scans_n",
     ].map((name) => [name, cells[columns.indexOf(name)] ?? ""]),
   );
@@ -163,7 +167,7 @@ for await (const line of createInterface({ input: source.pipe(unzipped) })) {
   if (Number(product.unique_scans_n) >= MIN_SCANS) products.push(product);
 }
 // Un export coupé donnerait une petite table sans rien dire.
-if (read < 3_000_000 || products.length < 3_000) {
+if (read < 3_000_000 || products.length < 20_000) {
   throw new Error(`Export incomplet : ${read} lignes, ${products.length} produits courants.`);
 }
 
@@ -172,8 +176,11 @@ const seen = new Set();
 products.sort((a, b) => b.unique_scans_n - a.unique_scans_n || a.code.localeCompare(b.code));
 for (const product of products) {
   const groups = `${product.categories_tags},${product.food_groups}`;
-  // Sans groupe d'aliments, rien ne dit que c'en est un : une crème solaire se scanne aussi.
-  const food = product.food_groups !== "" && !LEFT_OUT.test(groups);
+  // Une crème solaire se scanne aussi. Sans groupe d'aliments, il faut une catégorie et des calories.
+  const eaten =
+    product.food_groups !== "" ||
+    (product.categories_tags !== "" && Number(product["energy-kcal_100g"]) > 0);
+  const food = eaten && !LEFT_OUT.test(groups) && !POWDER.test(product.product_name);
   const text = food ? label(product) : null;
   // Le même produit a une fiche par format : « Nutella » 400 g et 1 kg n'est proposé qu'une fois.
   const key = text && [...new Set(plain(text))].sort().join(" ");
