@@ -148,6 +148,21 @@ const BATCH = 100;
 /** Leur limite est de dix recherches par minute. */
 const PAUSE_MS = 6_500;
 
+const PUBLISHED = "https://alvyn-maker-mn.github.io/produits-du-quotidien/composition/";
+
+/** Les ingrédients de la dernière publication, par code-barres. Aucune publication : aucune reprise. */
+async function published() {
+  const known = new Map();
+  for (let shard = 0; shard < 256; shard += 1) {
+    const name = shard.toString(16).padStart(2, "0");
+    const answer = await fetch(`${PUBLISHED}${name}.json`).catch(() => null);
+    if (!answer?.ok) continue;
+    for (const { id, ingredients } of Object.values((await answer.json()).foods))
+      if (ingredients) known.set(id, ingredients);
+  }
+  return known;
+}
+
 /** Demande la version française, cent fiches à la fois. Faute de réponse, mieux vaut rien qu'une autre langue. */
 async function translate(foods) {
   const doubtful = foods.filter(
@@ -158,8 +173,10 @@ async function translate(foods) {
   for (let from = 0; from < doubtful.length; from += BATCH)
     batches.push(doubtful.slice(from, from + BATCH).map(({ id }) => id.slice(4)));
   let failures = 0;
-  // Leur serveur refuse parfois une demande : elle repasse à la fin. Vingt refus, et on s'arrête là.
-  while (batches.length > 0 && failures < 20) {
+  // Leur serveur refuse parfois près d'une demande sur deux : elle repasse à la fin. Douze refus de suite, ou
+  // vingt-cinq minutes, et on s'arrête là.
+  const end = Date.now() + 25 * 60_000;
+  while (batches.length > 0 && failures < 12 && Date.now() < end) {
     const codes = batches.shift();
     try {
       const answer = await fetch(
@@ -169,12 +186,19 @@ async function translate(foods) {
       if (!answer.ok) throw new Error(String(answer.status));
       for (const one of (await answer.json()).products)
         french.set(`off:${one.code}`, listed(one.ingredients_text_fr ?? ""));
+      failures = 0;
     } catch (error) {
       failures += 1;
       batches.push(codes);
-      console.error(`Ingrédients en français, un lot à refaire : ${error.message}`);
+      if (failures === 12) console.error(`Traduction arrêtée : ${error.message}`);
     }
     await new Promise((resolve) => setTimeout(resolve, PAUSE_MS));
+  }
+  // Ce qui n'a pas pu être demandé cette semaine garde la version publiée la semaine d'avant.
+  if (batches.length > 0) {
+    console.error(`${batches.flat().length} fiches non demandées : reprise de la table publiée.`);
+    const left = new Set(batches.flat().map((code) => `off:${code}`));
+    for (const [id, text] of await published()) if (left.has(id)) french.set(id, text);
   }
   for (const food of doubtful) {
     const text = french.get(food.id) ?? null;
