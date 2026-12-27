@@ -29,7 +29,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Mise à jour de la table" -- produits.json
           git push
-      - run: mkdir site && cp produits.json README.md site/
+      - run: mkdir site && cp -r produits.json README.md composition site/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

@@ -1,6 +1,8 @@
 /**
  * Fabrique `produits.json` : des noms de produits de marque et un rayon, tirés de l'export public
- * d'Open Food Facts. Ni valeur nutritionnelle, ni image, ni code-barres.
+ * d'Open Food Facts, sans image. Et `composition/`, 256 petits fichiers : pour chaque nom, le code-barres, les
+ * valeurs pour 100 g ou 100 ml et les ingrédients, tels que déclarés. Un nom va toujours dans le même fichier
+ * (`shardOf`) : on ne lit que celui-là. Ce dossier est publié, pas enregistré dans le dépôt.
  *
  *   node produits.mjs [export.csv.gz]
  *
@@ -8,13 +10,14 @@
  * pour cela : ils demandent de passer par l'export.
  */
 import { createReadStream } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { createGunzip } from "node:zlib";
 
 const SOURCE = "https://static.openfoodfacts.org/data/en.openfoodfacts.org.products.csv.gz";
 const TARGET = new URL("produits.json", import.meta.url);
+const DETAILS = new URL("composition/", import.meta.url);
 
 /** Nombre de personnes ayant scanné le produit (`unique_scans_n`) : en dessous, il n'est pas courant. */
 const MIN_SCANS = 10;
@@ -97,6 +100,99 @@ const withoutSize = (name) =>
     )
     .replace(/(^|\s)([x×]\s*\d+|\d+\s*[x×])(?=\s|$)/gi, " ");
 
+/** Colonnes de l'export, pour 100 g ou 100 ml. */
+const NUTRITION = {
+  kcal: "energy-kcal_100g",
+  protein: "proteins_100g",
+  carbs: "carbohydrates_100g",
+  sugars: "sugars_100g",
+  fat: "fat_100g",
+  saturated: "saturated-fat_100g",
+  fiber: "fiber_100g",
+  salt: "salt_100g",
+  alcohol: "alcohol_100g",
+};
+const MAX_INGREDIENTS = 1500;
+
+/** Une valeur absente ou illisible vaut `null`, jamais zéro. */
+function measured(text) {
+  const value = Number(text);
+  return text === "" || !Number.isFinite(value) || value < 0 ? null : Math.round(value * 100) / 100;
+}
+
+/** Open Food Facts entoure les allergènes de traits bas. Une liste coupée tromperait : trop longue, elle est omise. */
+function listed(text) {
+  const clean = oneSpace(text.replace(/_/g, "").replace(/<[^>]*>/g, " "));
+  return clean === "" || clean.length > MAX_INGREDIENTS ? null : clean;
+}
+
+function details(product) {
+  return {
+    id: `off:${product.code}`,
+    nutrition: Object.fromEntries(
+      Object.entries(NUTRITION).map(([name, column]) => [name, measured(product[column])]),
+    ),
+    ingredients: listed(product.ingredients_text),
+  };
+}
+
+/** L'export ne donne les ingrédients que dans une langue, souvent l'anglais, même pour un produit français. */
+const IN_FRENCH =
+  /(?<!\p{L})(eau|sucre|sel|farine|lait|huile|et|avec|de|du|des|contient|blé|poudre|arômes?|beurre|graisse|légumes?|noix|jus|issue?|biologique|viande|sirop)(?!\p{L})/giu;
+const IN_ANOTHER =
+  /(?<!\p{L})(water|sugar|salt|wheat|flour|milk|oil|and|with|of|from|contains|powder|wasser|zucker|salz|und|mehl|agua|azúcar|sal|harina|aceite|acqua|zucchero|farina di|olio|suiker|zout|meel|en|van)(?!\p{L})/giu;
+const count = (text, pattern) => (text.match(pattern) ?? []).length;
+
+const LOOKUP = "https://world.openfoodfacts.org/api/v2/search";
+const BATCH = 100;
+/** Leur limite est de dix recherches par minute. */
+const PAUSE_MS = 6_500;
+
+/** Demande la version française, cent fiches à la fois. Faute de réponse, mieux vaut rien qu'une autre langue. */
+async function translate(foods) {
+  const doubtful = foods.filter(
+    ({ ingredients: text }) => text && count(text, IN_FRENCH) <= count(text, IN_ANOTHER),
+  );
+  const french = new Map();
+  const batches = [];
+  for (let from = 0; from < doubtful.length; from += BATCH)
+    batches.push(doubtful.slice(from, from + BATCH).map(({ id }) => id.slice(4)));
+  let failures = 0;
+  // Leur serveur refuse parfois une demande : elle repasse à la fin. Vingt refus, et on s'arrête là.
+  while (batches.length > 0 && failures < 20) {
+    const codes = batches.shift();
+    try {
+      const answer = await fetch(
+        `${LOOKUP}?code=${codes.join(",")}&fields=code,ingredients_text_fr&page_size=${BATCH}`,
+        { headers: { "User-Agent": "liste-de-courses/1.0" }, signal: AbortSignal.timeout(60_000) },
+      );
+      if (!answer.ok) throw new Error(String(answer.status));
+      for (const one of (await answer.json()).products)
+        french.set(`off:${one.code}`, listed(one.ingredients_text_fr ?? ""));
+    } catch (error) {
+      failures += 1;
+      batches.push(codes);
+      console.error(`Ingrédients en français, un lot à refaire : ${error.message}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, PAUSE_MS));
+  }
+  for (const food of doubtful) {
+    const text = french.get(food.id) ?? null;
+    if (text) food.ingredients = text;
+    else if (count(food.ingredients, IN_ANOTHER) > 0) food.ingredients = null;
+  }
+  const found = doubtful.filter(({ id }) => french.get(id)).length;
+  console.error(`${doubtful.length} listes d'ingrédients à traduire, ${found} trouvées en français.`);
+}
+
+/** FNV-1a sur les unités UTF-16 du nom, ramené à 256 fichiers : « 00 » à « ff ». */
+function shardOf(label) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < label.length; i += 1)
+    hash = Math.imul(hash ^ label.charCodeAt(i), 0x01000193) >>> 0;
+  return (hash & 0xff).toString(16).padStart(2, "0");
+}
+
 const plain = (text) =>
   text
     .toLowerCase()
@@ -159,7 +255,8 @@ for await (const line of createInterface({ input: source.pipe(unzipped) })) {
       "categories_tags",
       "countries_tags",
       "food_groups",
-      "energy-kcal_100g",
+      "ingredients_text",
+      ...Object.values(NUTRITION),
       "unique_scans_n",
     ].map((name) => [name, cells[columns.indexOf(name)] ?? ""]),
   );
@@ -171,7 +268,11 @@ if (read < 3_000_000 || products.length < 20_000) {
   throw new Error(`Export incomplet : ${read} lignes, ${products.length} produits courants.`);
 }
 
+const missing = ["ingredients_text", ...Object.values(NUTRITION)].filter((c) => !columns.includes(c));
+if (missing.length > 0) throw new Error(`Colonnes disparues de l'export : ${missing.join(", ")}`);
+
 const byAisle = new Map();
+const shards = new Map();
 const seen = new Set();
 products.sort((a, b) => b.unique_scans_n - a.unique_scans_n || a.code.localeCompare(b.code));
 for (const product of products) {
@@ -189,6 +290,8 @@ for (const product of products) {
   const group = product.food_groups.split(",").at(-1).replace("en:", "");
   const aisle = APART.test(product.categories_tags) ? "autres" : (AISLES[group] ?? "autres");
   byAisle.set(aisle, [...(byAisle.get(aisle) ?? []), text]);
+  const shard = shardOf(text);
+  shards.set(shard, { ...shards.get(shard), [text]: details(product) });
 }
 
 // Une chute brutale vient d'un export abîmé ou d'un changement de format : on garde l'ancienne table.
@@ -216,6 +319,11 @@ if (!before || JSON.stringify(before.names) !== JSON.stringify(names)) {
   };
   await writeFile(TARGET, `${JSON.stringify(table, null, 1)}\n`);
 }
+await translate([...shards.values()].flatMap((foods) => Object.values(foods)));
+await rm(DETAILS, { recursive: true, force: true });
+await mkdir(DETAILS, { recursive: true });
+for (const [shard, foods] of shards)
+  await writeFile(new URL(`${shard}.json`, DETAILS), JSON.stringify({ foods }));
 console.error(
   `${read} fiches lues, ${products.length} courantes en France, ${seen.size} noms gardés.`,
 );
