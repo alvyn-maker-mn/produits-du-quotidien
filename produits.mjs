@@ -1,7 +1,7 @@
 /**
  * Fabrique `produits.json` : des noms de produits de marque et un rayon, tirés de l'export public
  * d'Open Food Facts, sans image. Et `composition/`, 256 petits fichiers : pour chaque nom, le code-barres, les
- * valeurs pour 100 g ou 100 ml et les ingrédients, tels que déclarés. Un nom va toujours dans le même fichier
+ * valeurs pour 100 g ou 100 ml, les ingrédients et les catégories, tels que déclarés. Un nom va toujours dans le même fichier
  * (`shardOf`) : on ne lit que celui-là. Ce dossier est publié, pas enregistré dans le dépôt.
  *
  *   node produits.mjs [export.csv.gz]
@@ -120,11 +120,25 @@ function measured(text) {
   return text === "" || !Number.isFinite(value) || value < 0 ? null : Math.round(value * 100) / 100;
 }
 
+const ENTITIES = { lt: "<", gt: ">", amp: "&", quot: '"', nbsp: " " };
+
 /** Open Food Facts entoure les allergènes de traits bas. Une liste coupée tromperait : trop longue, elle est omise. */
 function listed(text) {
-  const clean = oneSpace(text.replace(/_/g, "").replace(/<[^>]*>/g, " "));
+  const clean = oneSpace(
+    text
+      .replace(/_/g, "")
+      .replace(/<[^>]*>/g, " ")
+      .replace(/&(lt|gt|amp|quot|nbsp|#0?39);/g, (_, name) => ENTITIES[name] ?? "'"),
+  );
   return clean === "" || clean.length > MAX_INGREDIENTS ? null : clean;
 }
+
+/** Catégories et ingrédients reconnus par Open Food Facts, sans leur préfixe de langue. */
+const tagged = (text) =>
+  text
+    .split(",")
+    .filter((tag) => tag.startsWith("en:"))
+    .map((tag) => tag.slice(3));
 
 function details(product) {
   return {
@@ -133,6 +147,8 @@ function details(product) {
       Object.entries(NUTRITION).map(([name, column]) => [name, measured(product[column])]),
     ),
     ingredients: listed(product.ingredients_text),
+    tags: tagged(product.categories_tags),
+    ingredientTags: tagged(product.ingredients_tags),
   };
 }
 
@@ -280,6 +296,7 @@ for await (const line of createInterface({ input: source.pipe(unzipped) })) {
       "countries_tags",
       "food_groups",
       "ingredients_text",
+      "ingredients_tags",
       ...Object.values(NUTRITION),
       "unique_scans_n",
     ].map((name) => [name, cells[columns.indexOf(name)] ?? ""]),
@@ -292,7 +309,7 @@ if (read < 3_000_000 || products.length < 20_000) {
   throw new Error(`Export incomplet : ${read} lignes, ${products.length} produits courants.`);
 }
 
-const missing = ["ingredients_text", ...Object.values(NUTRITION)].filter((c) => !columns.includes(c));
+const missing = ["ingredients_text", "ingredients_tags", ...Object.values(NUTRITION)].filter((c) => !columns.includes(c));
 if (missing.length > 0) throw new Error(`Colonnes disparues de l'export : ${missing.join(", ")}`);
 
 const byAisle = new Map();
